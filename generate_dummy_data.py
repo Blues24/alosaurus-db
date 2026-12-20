@@ -1,12 +1,25 @@
 import random
 from datetime import datetime, timedelta
 
+from faker import Faker
+from faker.providers import person as _person_provider
+
 OUTPUT_FILE = "alosaurus_full_500k.sql"
 JUMLAH_BESAR = 500_000  # Untuk seller, bidder, dan transaksi_escrow
 JUMLAH_ITEM = 50_000    # Untuk item, kurasi_lot, dan sesi_lelang
 BATCH_SIZE = 1_000      # Jumlah baris per satu statement INSERT
 
 random.seed(42)
+Faker.seed(42)
+faker = Faker()
+
+# Ekstensi provider person untuk nama Indonesia (faker 18+)
+# Modul id tidak tersedia di faker >= 40; default provider sudah cukup
+# (fallback otomatis jika provider tidak ada).
+try:
+    _person_provider.id.ID.install(faker)
+except (AttributeError, Exception):
+    pass  # fallback ke nama default tetap aman
 
 
 def esc(val):
@@ -107,12 +120,12 @@ base_time = datetime(2026, 1, 1, 8, 0, 0)
 # ==========================================
 def gen_seller_rows():
     for i in range(1, JUMLAH_BESAR + 1):
-        nd = nama_depan[i % len(nama_depan)]
-        sf = suffix_toko[(i // 7) % len(suffix_toko)]
+        nama_seller = f"{faker.first_name()} {suffix_toko[random.randint(0, len(suffix_toko)-1)]} #{i}"
+        email_seller = faker.email()  # realistische email
         yield (
             i,
-            f"{nd} {sf} #{i}",
-            f"{nd.lower()}.seller{i}@mail.com",
+            nama_seller,
+            email_seller,
             random.choice(status_verif_seller),
             round(random.uniform(3.8, 5.0), 1),
         )
@@ -120,12 +133,12 @@ def gen_seller_rows():
 
 def gen_bidder_rows():
     for i in range(1, JUMLAH_BESAR + 1):
-        nd = nama_depan[i % len(nama_depan)]
-        nb = nama_belakang[(i // 5) % len(nama_belakang)]
+        nama_bidder = f"{faker.first_name()} {faker.last_name()}"
+        email_bidder = faker.email()
         yield (
             i,
-            f"{nd} {nb}",
-            f"{nd.lower()}.{nb.lower()}{i}@mail.com",
+            nama_bidder,
+            email_bidder,
             random.randrange(100_000, 30_000_000, 50_000),
             random.choice([0, 0, 0, 500_000, 1_500_000, 2_600_000]),
             random.choice(status_akun_bidder),
@@ -166,6 +179,9 @@ def gen_sesi_rows():
 
 def gen_transaksi_rows():
     start_trx = datetime(2026, 1, 1, 9, 0, 0)
+    catatan_transaksi_list = [
+        faker.sentence(nb_words=8) for _ in range(10)
+    ]
     for i in range(1, JUMLAH_BESAR + 1):
         id_sesi = (i % JUMLAH_ITEM) + 1
         id_bidder = random.randint(1, JUMLAH_BESAR)
@@ -199,7 +215,7 @@ def gen_transaksi_rows():
             dana_bersih_seller,
             waktu_trx,
             random.choice(status_serah_terima_list),
-            random.choice(catatan_list),
+            random.choice(catatan_transaksi_list),
         )
 
 

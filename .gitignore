@@ -1,0 +1,12 @@
+# Python venv
+.venv/
+
+# Large SQL output (regeneratable via generate_dummy_data.py)
+*.sql
+
+# Old zip dump
+alosaurus_dummy_data.zip
+
+# Python
+__pycache__/
+*.pyc
