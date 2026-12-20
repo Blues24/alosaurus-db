@@ -1,13 +1,14 @@
+import gzip
 import random
 from datetime import datetime, timedelta
 
 from faker import Faker
 from faker.providers import person as _person_provider
 
-OUTPUT_FILE = "alosaurus_full_500k.sql"
+OUTPUT_FILE = "alosaurus_full_500k.sql.gz"  # .gz untuk hasil upload lebih cepat
 JUMLAH_BESAR = 500_000  # Untuk seller, bidder, dan transaksi_escrow
 JUMLAH_ITEM = 50_000    # Untuk item, kurasi_lot, dan sesi_lelang
-BATCH_SIZE = 1_000      # Jumlah baris per satu statement INSERT
+BATCH_SIZE = 5_000      # Jumlah baris per satu statement INSERT (500K+ jadi lebih efisien)
 
 random.seed(42)
 Faker.seed(42)
@@ -349,7 +350,7 @@ CREATE TABLE transaksi_escrow (
 """
 
 print(f"Memulai pembuatan {OUTPUT_FILE} ...")
-with open(OUTPUT_FILE, "w", encoding="utf-8", buffering=1024 * 1024) as f:
+with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
     # 1. DDL
     f.write(schema_sql)
     print("[OK] DDL Schema             -> Ditulis")

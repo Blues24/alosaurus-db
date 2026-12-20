@@ -3,6 +3,7 @@
 
 # Large SQL output (regeneratable via generate_dummy_data.py)
 *.sql
+*.sql.gz
 
 # Old zip dump
 alosaurus_dummy_data.zip
