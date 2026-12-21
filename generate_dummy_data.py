@@ -1,14 +1,35 @@
 import gzip
 import random
+import re
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 
+import bcrypt
 from faker import Faker
 from faker.providers import person as _person_provider
 
 OUTPUT_FILE = "alosaurus_full_500k.sql.gz"  # .gz untuk hasil upload lebih cepat
-JUMLAH_BESAR = 500_000  # Untuk seller, bidder, dan transaksi_escrow
-JUMLAH_ITEM = 50_000    # Untuk item, kurasi_lot, dan sesi_lelang
-BATCH_SIZE = 5_000      # Jumlah baris per satu statement INSERT (500K+ jadi lebih efisien)
+JUMLAH_BESAR = 500_000      # Untuk seller dan bidder
+JUMLAH_ITEM = 50_000        # Untuk item, kurasi_lot, dan sesi_lelang
+JUMLAH_SESI_AKTIF = 10      # Sesi live agar bidding, anti-snipe & settlement ticker langsung jalan
+JUMLAH_SESI_MENUNGGU = 5    # Sesi terjadwal yang belum dimulai
+JUMLAH_SESI_SELESAI = JUMLAH_ITEM - JUMLAH_SESI_AKTIF - JUMLAH_SESI_MENUNGGU
+BATCH_SIZE = 5_000          # Jumlah baris per satu statement INSERT
+
+PLATFORM_FEE_PCT = Decimal("0.05")
+
+# Kredensial akun dev/demo (di-hash sekali per role menggunakan bcrypt $2a$ cost 10
+# agar kompatibel dengan Go/Java dan pembuatan 500K baris tetap cepat):
+#   id=1  admin@alosaurus.local       / admin123     (role='admin')
+#   id=2  operator@alosaurus.local    / operator123  (role='operator')
+#   id=3  bidder.demo@alosaurus.local / bidder123    (role='bidder')
+#   id=4+ <nama>.<belakang><id>@mail.com / bidder123 (role='bidder')
+DEMO_PASSWORDS = {
+    "admin": "admin123",
+    "operator": "operator123",
+    "bidder": "bidder123",
+}
+BCRYPT_ROUNDS = 10
 
 random.seed(42)
 Faker.seed(42)
@@ -24,13 +45,32 @@ except (AttributeError, Exception):
 
 
 def esc(val):
-    """Escape nilai untuk format SQL literal."""
+    """Escape nilai untuk format SQL literal (MySQL/MariaDB)."""
     if val is None:
         return "NULL"
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float, Decimal)):
         return str(val)
-    teks = str(val).replace("'", "''")
+    teks = str(val).replace("\\", "\\\\").replace("'", "''")
     return f"'{teks}'"
+
+
+def slug_email_part(text):
+    """Normalisasi teks menjadi karakter ASCII alfanumerik huruf kecil untuk email."""
+    cleaned = re.sub(r"[^a-z0-9]", "", text.lower())
+    return cleaned or "user"
+
+
+def round_half_up(value):
+    """Pembulatan half-away-from-zero agar identik dengan math.Round di Go untuk nilai >= 0."""
+    return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def hash_password_once(plaintext):
+    """Hash password plaintext dengan bcrypt $2a$ (kompatibel lintas bahasa)."""
+    return bcrypt.hashpw(
+        plaintext.encode("utf-8"),
+        bcrypt.gensalt(rounds=BCRYPT_ROUNDS, prefix=b"2a"),
+    ).decode("ascii")
 
 
 def tulis_batch_insert(f, nama_tabel, kolom_list, rows_generator):
@@ -112,8 +152,26 @@ catatan_list = [
 ]
 
 biaya_metode_map = {row[0]: row[3] for row in metode_pembayaran_data}
-pajak_map = {row[0]: (row[3] / 100.0, row[4]) for row in jenis_pajak_data}
+pajak_map = {row[0]: (Decimal(str(row[3])) / Decimal("100"), row[4]) for row in jenis_pajak_data}
 base_time = datetime(2026, 1, 1, 8, 0, 0)
+now_time = datetime.now().replace(microsecond=0)
+
+
+def compute_fees(harga_terbentuk, id_pajak, id_metode):
+    """Hitung biaya aplikasi, pajak, total bayar, dan dana bersih seller.
+    Identik dengan internal/service/fees.go (math.Round pada nilai >= 0).
+    """
+    harga_dec = Decimal(harga_terbentuk)
+    biaya_aplikasi = round_half_up(harga_dec * PLATFORM_FEE_PCT)
+
+    tarif, dasar = pajak_map[id_pajak]
+    objek_pajak = biaya_aplikasi if dasar == "biaya_aplikasi" else harga_terbentuk
+    nominal_pajak = round_half_up(Decimal(objek_pajak) * tarif)
+
+    biaya_layanan = biaya_metode_map[id_metode]
+    total_bayar_bidder = harga_terbentuk + nominal_pajak + biaya_layanan
+    dana_bersih_seller = harga_terbentuk - biaya_aplikasi
+    return biaya_aplikasi, nominal_pajak, total_bayar_bidder, dana_bersih_seller
 
 
 # ==========================================
@@ -132,28 +190,63 @@ def gen_seller_rows():
         )
 
 
-def gen_bidder_rows():
-    for i in range(1, JUMLAH_BESAR + 1):
-        nama_bidder = f"{faker.first_name()} {faker.last_name()}"
-        email_bidder = faker.email()
+def gen_bidder_rows(password_hashes, active_holds):
+    # Akun seed eksplisit untuk testing role/auth (saldo_tertahan=0)
+    seeded_accounts = [
+        (1, "Admin ALOSAURUS", "admin@alosaurus.local", password_hashes["admin"], "admin", 50_000_000, 0, "Aktif"),
+        (2, "Operator ALOSAURUS", "operator@alosaurus.local", password_hashes["operator"], "operator", 50_000_000, 0, "Aktif"),
+        (3, "Demo Bidder", "bidder.demo@alosaurus.local", password_hashes["bidder"], "bidder", 50_000_000, 0, "Aktif"),
+    ]
+    for row in seeded_accounts:
+        yield row
+
+    bidder_hash = password_hashes["bidder"]
+    for i in range(len(seeded_accounts) + 1, JUMLAH_BESAR + 1):
+        first = faker.first_name()
+        last = faker.last_name()
+        nama_bidder = f"{first} {last}"
+        email_bidder = f"{slug_email_part(first)}.{slug_email_part(last)}{i}@mail.com"
+
+        if i in active_holds:
+            # Incumbent winner sesi 'Aktif': saldo_tertahan == harga_saat_ini,
+            # akun wajib 'Aktif', dan saldo_tersedia cukup untuk pajak/layanan saat settle.
+            saldo_tertahan = active_holds[i]
+            saldo_tersedia = random.randrange(5_000_000, 30_000_000, 50_000)
+            status_akun = "Aktif"
+        else:
+            saldo_tertahan = 0
+            saldo_tersedia = random.randrange(100_000, 30_000_000, 50_000)
+            status_akun = random.choice(status_akun_bidder)
+
         yield (
             i,
             nama_bidder,
             email_bidder,
-            random.randrange(100_000, 30_000_000, 50_000),
-            random.choice([0, 0, 0, 500_000, 1_500_000, 2_600_000]),
-            random.choice(status_akun_bidder),
+            bidder_hash,
+            "bidder",
+            saldo_tersedia,
+            saldo_tertahan,
+            status_akun,
         )
 
 
-def gen_item_rows():
+def build_item_rows():
+    """Buat seluruh baris item sekaligus map id_item -> id_seller untuk menjaga invarian."""
+    item_rows = []
+    item_seller = {}
     for i in range(1, JUMLAH_ITEM + 1):
         kat, rar, nama_itm, harga, stok = contoh_item[i % len(contoh_item)]
-        yield (
-            i, f"ALO-ITM-{i:06d}", random.randint(1, JUMLAH_BESAR),
+        id_seller = random.randint(1, JUMLAH_BESAR)
+        # Hindari seller id bentrok dengan akun seed/incumbent id 1..30 agar demo bidding aman
+        if i > JUMLAH_SESI_SELESAI and id_seller <= 30:
+            id_seller += 100
+        item_seller[i] = id_seller
+        item_rows.append((
+            i, f"ALO-ITM-{i:06d}", id_seller,
             kat, random.randint(1, 5), rar, f"{nama_itm} #{i}",
             harga, stok, "Tersedia"
-        )
+        ))
+    return item_rows, item_seller
 
 
 def gen_kurasi_rows():
@@ -163,48 +256,115 @@ def gen_kurasi_rows():
         yield (i, i, jalur, "Disetujui", "Siap Tayang", "Lolos verifikasi kurator")
 
 
-def gen_sesi_rows():
+def build_sesi_data(item_seller):
+    """Bangun sesi_lelang, riwayat_bid (untuk sesi 'Aktif'), active_holds, dan settled_sessions."""
+    sesi_rows = []
+    riwayat_bid_rows = []
+    settled_sessions = []
+    active_holds = {}
+
+    # Offset waktu selesai sesi 'Aktif' (beberapa mendekati expiry untuk demo anti-snipe & ticker)
+    active_end_offsets = [
+        timedelta(minutes=2),
+        timedelta(minutes=5),
+        timedelta(minutes=10),
+        timedelta(minutes=30),
+        timedelta(hours=1),
+        timedelta(hours=2),
+        timedelta(hours=4),
+        timedelta(hours=6),
+        timedelta(hours=12),
+        timedelta(hours=24),
+    ]
+
+    riwayat_id = 1
+    next_incumbent_id = 4  # id 1=admin, 2=operator, 3=demo bidder (bersih tanpa hold)
+
     for i in range(1, JUMLAH_ITEM + 1):
-        harga = contoh_item[i % len(contoh_item)][3]
-        mulai = base_time + timedelta(minutes=i * 5)
-        selesai = mulai + timedelta(minutes=30)
-        kelipatan = 50_000 if harga < 5_000_000 else 250_000
-        harga_akhir = harga + (kelipatan * random.randint(1, 10))
-        yield (
-            i, i,
-            mulai.strftime("%Y-%m-%d %H:%M:%S"),
-            selesai.strftime("%Y-%m-%d %H:%M:%S"),
-            kelipatan, harga_akhir, random.randint(1, JUMLAH_BESAR), "Selesai"
-        )
+        harga_dasar = contoh_item[i % len(contoh_item)][3]
+        kelipatan = 50_000 if harga_dasar < 5_000_000 else 250_000
+
+        if i <= JUMLAH_SESI_SELESAI:
+            mulai = base_time + timedelta(minutes=i * 5)
+            selesai = mulai + timedelta(minutes=30)
+            harga_akhir = harga_dasar + (kelipatan * random.randint(1, 10))
+            id_pemenang = random.randint(4, JUMLAH_BESAR)
+            status_sesi = "Selesai"
+            sesi_rows.append((
+                i, i,
+                mulai.strftime("%Y-%m-%d %H:%M:%S"),
+                selesai.strftime("%Y-%m-%d %H:%M:%S"),
+                kelipatan, harga_akhir, id_pemenang, status_sesi,
+            ))
+            settled_sessions.append((i, id_pemenang, harga_akhir, selesai))
+
+        elif i <= JUMLAH_SESI_SELESAI + JUMLAH_SESI_AKTIF:
+            idx = i - JUMLAH_SESI_SELESAI - 1
+            offset_selesai = active_end_offsets[idx % len(active_end_offsets)]
+            mulai = now_time - timedelta(minutes=30)
+            selesai = now_time + offset_selesai
+
+            # Pilih incumbent unik agar 1 bidder memegang tepat 1 sesi aktif
+            incumbent_id = next_incumbent_id
+            while incumbent_id == item_seller[i]:
+                incumbent_id += 1
+            next_incumbent_id = incumbent_id + 1
+
+            bid_steps = 3
+            harga_saat_ini = harga_dasar + kelipatan * bid_steps
+            active_holds[incumbent_id] = harga_saat_ini
+
+            sesi_rows.append((
+                i, i,
+                mulai.strftime("%Y-%m-%d %H:%M:%S"),
+                selesai.strftime("%Y-%m-%d %H:%M:%S"),
+                kelipatan, harga_saat_ini, incumbent_id, "Aktif",
+            ))
+
+            # Seed riwayat_bid audit log (berakhir pada incumbent_id & harga_saat_ini)
+            prev_bidder_a = 100 + idx * 2
+            prev_bidder_b = 101 + idx * 2
+            bid_sequence = [
+                (prev_bidder_a, harga_dasar + kelipatan, mulai + timedelta(minutes=5)),
+                (prev_bidder_b, harga_dasar + kelipatan * 2, mulai + timedelta(minutes=12)),
+                (incumbent_id, harga_saat_ini, mulai + timedelta(minutes=20)),
+            ]
+            for b_id, nominal, waktu in bid_sequence:
+                riwayat_bid_rows.append((
+                    riwayat_id, i, b_id, nominal, waktu.strftime("%Y-%m-%d %H:%M:%S")
+                ))
+                riwayat_id += 1
+
+        else:
+            idx = i - JUMLAH_SESI_SELESAI - JUMLAH_SESI_AKTIF
+            mulai = now_time + timedelta(hours=idx)
+            selesai = mulai + timedelta(hours=1)
+            sesi_rows.append((
+                i, i,
+                mulai.strftime("%Y-%m-%d %H:%M:%S"),
+                selesai.strftime("%Y-%m-%d %H:%M:%S"),
+                kelipatan, harga_dasar, None, "Menunggu",
+            ))
+
+    return sesi_rows, active_holds, riwayat_bid_rows, settled_sessions
 
 
-def gen_transaksi_rows():
-    start_trx = datetime(2026, 1, 1, 9, 0, 0)
+def gen_transaksi_rows(settled_sessions):
     catatan_transaksi_list = [
         faker.sentence(nb_words=8) for _ in range(10)
     ]
-    for i in range(1, JUMLAH_BESAR + 1):
-        id_sesi = (i % JUMLAH_ITEM) + 1
-        id_bidder = random.randint(1, JUMLAH_BESAR)
+    for trx_id, (id_sesi, id_bidder, harga_terbentuk, waktu_selesai) in enumerate(settled_sessions, start=1):
         id_metode = random.randint(1, 5)
         id_pajak = random.choice([2, 2, 2, 3, 4])
 
-        harga_terbentuk = random.randrange(150_000, 20_000_000, 50_000)
-        biaya_aplikasi = int(harga_terbentuk * 0.05)
-
-        tarif, dasar = pajak_map[id_pajak]
-        objek_pajak = biaya_aplikasi if dasar == "biaya_aplikasi" else harga_terbentuk
-        nominal_pajak = int(objek_pajak * tarif)
-
-        biaya_layanan = biaya_metode_map[id_metode]
-        total_bayar_bidder = harga_terbentuk + nominal_pajak + biaya_layanan
-        dana_bersih_seller = harga_terbentuk - biaya_aplikasi
-
-        waktu_trx = (start_trx + timedelta(seconds=i * 15)).strftime("%Y-%m-%d %H:%M:%S")
+        biaya_aplikasi, nominal_pajak, total_bayar_bidder, dana_bersih_seller = compute_fees(
+            harga_terbentuk, id_pajak, id_metode
+        )
+        waktu_trx = (waktu_selesai + timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S")
 
         yield (
-            i,
-            f"ALO-TRX-{i:06d}",
+            trx_id,
+            f"ALO-TRX-{trx_id:06d}",
             id_sesi,
             id_bidder,
             id_metode,
@@ -224,13 +384,12 @@ def gen_transaksi_rows():
 # PENULISAN KE 1 FILE SQL TUNGGAL
 # ==========================================
 schema_sql = """-- ============================================================================
--- FULL DATABASE DUMP: ALOSAURUS (500K Seller, 500K Bidder, 500K Transaksi)
--- Kompatibel dengan PostgreSQL & MariaDB
+-- FULL DATABASE DUMP: ALOSAURUS (500K Seller, 500K Bidder, 50K Sesi, 1:1 Escrow)
+-- Target: MySQL / MariaDB (InnoDB)
 -- ============================================================================
 
-BEGIN;
-
 DROP TABLE IF EXISTS transaksi_escrow;
+DROP TABLE IF EXISTS riwayat_bid;
 DROP TABLE IF EXISTS sesi_lelang;
 DROP TABLE IF EXISTS kurasi_lot;
 DROP TABLE IF EXISTS item;
@@ -246,22 +405,22 @@ DROP TABLE IF EXISTS kategori;
 CREATE TABLE kategori (
     id INT PRIMARY KEY,
     nama_kategori VARCHAR(50) NOT NULL
-);
+) ENGINE=InnoDB;
 
 CREATE TABLE rarity (
     id INT PRIMARY KEY,
     nama_rarity VARCHAR(30) NOT NULL
-);
+) ENGINE=InnoDB;
 
 CREATE TABLE platform (
     id INT PRIMARY KEY,
     nama_platform VARCHAR(50) NOT NULL
-);
+) ENGINE=InnoDB;
 
 CREATE TABLE jalur_penjualan (
     id INT PRIMARY KEY,
     nama_jalur VARCHAR(50) NOT NULL
-);
+) ENGINE=InnoDB;
 
 CREATE TABLE metode_pembayaran (
     id INT PRIMARY KEY,
@@ -269,7 +428,7 @@ CREATE TABLE metode_pembayaran (
     kategori_metode VARCHAR(40) NOT NULL,
     biaya_layanan_tetap BIGINT NOT NULL DEFAULT 0,
     status VARCHAR(20) NOT NULL
-);
+) ENGINE=InnoDB;
 
 CREATE TABLE jenis_pajak (
     id INT PRIMARY KEY,
@@ -278,7 +437,7 @@ CREATE TABLE jenis_pajak (
     persentase_tarif DECIMAL(5,2) NOT NULL,
     dasar_pengenaan VARCHAR(30) NOT NULL,
     status VARCHAR(20) NOT NULL
-);
+) ENGINE=InnoDB;
 
 CREATE TABLE seller (
     id INT PRIMARY KEY,
@@ -286,68 +445,105 @@ CREATE TABLE seller (
     kontak VARCHAR(100) NOT NULL,
     status_verifikasi VARCHAR(30) NOT NULL,
     rating DECIMAL(3,1) NOT NULL
-);
+) ENGINE=InnoDB;
 
 CREATE TABLE bidder (
     id INT PRIMARY KEY,
     nama_bidder VARCHAR(100) NOT NULL,
     email VARCHAR(100) NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    role ENUM('bidder', 'operator', 'admin') NOT NULL DEFAULT 'bidder',
     saldo_tersedia BIGINT NOT NULL DEFAULT 0,
     saldo_tertahan BIGINT NOT NULL DEFAULT 0,
-    status_akun VARCHAR(20) NOT NULL
-);
+    status_akun VARCHAR(20) NOT NULL,
+    UNIQUE KEY uq_bidder_email (email)
+) ENGINE=InnoDB;
 
 CREATE TABLE item (
     id INT PRIMARY KEY,
     kode_item VARCHAR(30) NOT NULL UNIQUE,
-    id_seller INT NOT NULL REFERENCES seller(id),
-    id_kategori INT NOT NULL REFERENCES kategori(id),
-    id_platform INT NOT NULL REFERENCES platform(id),
-    id_rarity INT NOT NULL REFERENCES rarity(id),
+    id_seller INT NOT NULL,
+    id_kategori INT NOT NULL,
+    id_platform INT NOT NULL,
+    id_rarity INT NOT NULL,
     nama_item VARCHAR(150) NOT NULL,
     harga_dasar BIGINT NOT NULL,
     stok INT NOT NULL,
-    status VARCHAR(20) NOT NULL
-);
+    status VARCHAR(20) NOT NULL,
+    CONSTRAINT fk_item_seller FOREIGN KEY (id_seller) REFERENCES seller(id),
+    CONSTRAINT fk_item_kategori FOREIGN KEY (id_kategori) REFERENCES kategori(id),
+    CONSTRAINT fk_item_platform FOREIGN KEY (id_platform) REFERENCES platform(id),
+    CONSTRAINT fk_item_rarity FOREIGN KEY (id_rarity) REFERENCES rarity(id)
+) ENGINE=InnoDB;
 
 CREATE TABLE kurasi_lot (
     id INT PRIMARY KEY,
-    id_item INT NOT NULL REFERENCES item(id),
-    id_jalur_penjualan INT NOT NULL REFERENCES jalur_penjualan(id),
+    id_item INT NOT NULL,
+    id_jalur_penjualan INT NOT NULL,
     status_kurasi VARCHAR(30) NOT NULL,
     status_lot VARCHAR(30) NOT NULL,
-    catatan_kurator TEXT
-);
+    catatan_kurator TEXT,
+    CONSTRAINT fk_kurasi_item FOREIGN KEY (id_item) REFERENCES item(id),
+    CONSTRAINT fk_kurasi_jalur FOREIGN KEY (id_jalur_penjualan) REFERENCES jalur_penjualan(id)
+) ENGINE=InnoDB;
 
 CREATE TABLE sesi_lelang (
     id INT PRIMARY KEY,
-    id_kurasi_lot INT NOT NULL REFERENCES kurasi_lot(id),
+    id_kurasi_lot INT NOT NULL,
     waktu_mulai TIMESTAMP NOT NULL,
     waktu_selesai TIMESTAMP NOT NULL,
     kelipatan_bid BIGINT NOT NULL,
     harga_saat_ini BIGINT NOT NULL,
-    id_pemenang_sementara INT REFERENCES bidder(id),
-    status_sesi VARCHAR(30) NOT NULL
-);
+    id_pemenang_sementara INT NULL,
+    status_sesi VARCHAR(30) NOT NULL,
+    CONSTRAINT fk_sesi_kurasi FOREIGN KEY (id_kurasi_lot) REFERENCES kurasi_lot(id),
+    CONSTRAINT fk_sesi_pemenang FOREIGN KEY (id_pemenang_sementara) REFERENCES bidder(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS riwayat_bid (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    id_sesi_lelang INT NOT NULL,
+    id_bidder INT NOT NULL,
+    nominal_bid BIGINT NOT NULL,
+    waktu_bid TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_sesi (id_sesi_lelang),
+    INDEX idx_bidder (id_bidder),
+    CONSTRAINT fk_riwayat_bid_sesi FOREIGN KEY (id_sesi_lelang) REFERENCES sesi_lelang(id),
+    CONSTRAINT fk_riwayat_bid_bidder FOREIGN KEY (id_bidder) REFERENCES bidder(id)
+) ENGINE=InnoDB;
 
 CREATE TABLE transaksi_escrow (
-    id INT PRIMARY KEY,
-    kode_transaksi VARCHAR(30) NOT NULL UNIQUE,
-    id_sesi_lelang INT NOT NULL REFERENCES sesi_lelang(id),
-    id_bidder INT NOT NULL REFERENCES bidder(id),
-    id_metode_pembayaran INT NOT NULL REFERENCES metode_pembayaran(id),
-    id_jenis_pajak INT NOT NULL REFERENCES jenis_pajak(id),
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    kode_transaksi VARCHAR(50) NOT NULL UNIQUE,
+    id_sesi_lelang INT NOT NULL,
+    id_bidder INT NOT NULL,
+    id_metode_pembayaran INT NOT NULL,
+    id_jenis_pajak INT NOT NULL,
     harga_terbentuk BIGINT NOT NULL,
     biaya_aplikasi BIGINT NOT NULL,
     nominal_pajak BIGINT NOT NULL,
     total_bayar_bidder BIGINT NOT NULL,
     dana_bersih_seller BIGINT NOT NULL,
     waktu_transaksi TIMESTAMP NOT NULL,
-    status_serah_terima VARCHAR(50) NOT NULL,
-    catatan_transaksi TEXT
-);
+    status_serah_terima ENUM(
+        'Selesai - Dana Cair ke Seller',
+        'Menunggu Serah Terima Aset',
+        'Dalam Verifikasi Kurator'
+    ) NOT NULL,
+    catatan_transaksi TEXT,
+    UNIQUE KEY uq_escrow_sesi (id_sesi_lelang),
+    CONSTRAINT fk_escrow_sesi FOREIGN KEY (id_sesi_lelang) REFERENCES sesi_lelang(id),
+    CONSTRAINT fk_escrow_bidder FOREIGN KEY (id_bidder) REFERENCES bidder(id),
+    CONSTRAINT fk_escrow_metode FOREIGN KEY (id_metode_pembayaran) REFERENCES metode_pembayaran(id),
+    CONSTRAINT fk_escrow_pajak FOREIGN KEY (id_jenis_pajak) REFERENCES jenis_pajak(id)
+) ENGINE=InnoDB;
+
+START TRANSACTION;
 
 """
+
+print(f"Menyiapkan bcrypt hashes untuk akun demo ...")
+password_hashes = {role: hash_password_once(pwd) for role, pwd in DEMO_PASSWORDS.items()}
 
 print(f"Memulai pembuatan {OUTPUT_FILE} ...")
 with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
@@ -380,23 +576,30 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
         jenis_pajak_data
     )
 
-    # 3. 500K Seller & 500K Bidder
+    # 3. 500K Seller
     tulis_batch_insert(
         f, "seller",
         ["id", "nama_seller", "kontak", "status_verifikasi", "rating"],
         gen_seller_rows()
     )
+
+    # Siapkan item & sesi lebih dulu agar saldo_tertahan incumbent cocok tepat
+    # dengan harga_saat_ini sesi 'Aktif', dan transaksi_escrow 1:1 dengan sesi 'Selesai'.
+    item_rows, item_seller = build_item_rows()
+    sesi_rows, active_holds, riwayat_bid_rows, settled_sessions = build_sesi_data(item_seller)
+
+    # 4. 500K Bidder (dengan role, email unik, password_hash bcrypt, dan saldo_tertahan ter-rekonsiliasi)
     tulis_batch_insert(
         f, "bidder",
-        ["id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"],
-        gen_bidder_rows()
+        ["id", "nama_bidder", "email", "password_hash", "role", "saldo_tersedia", "saldo_tertahan", "status_akun"],
+        gen_bidder_rows(password_hashes, active_holds)
     )
 
-    # 4. 50K Item, Kurasi, Sesi Lelang
+    # 5. 50K Item, Kurasi, Sesi Lelang, dan Riwayat Bid (sampel untuk sesi 'Aktif')
     tulis_batch_insert(
         f, "item",
         ["id", "kode_item", "id_seller", "id_kategori", "id_platform", "id_rarity", "nama_item", "harga_dasar", "stok", "status"],
-        gen_item_rows()
+        item_rows
     )
     tulis_batch_insert(
         f, "kurasi_lot",
@@ -406,10 +609,15 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
     tulis_batch_insert(
         f, "sesi_lelang",
         ["id", "id_kurasi_lot", "waktu_mulai", "waktu_selesai", "kelipatan_bid", "harga_saat_ini", "id_pemenang_sementara", "status_sesi"],
-        gen_sesi_rows()
+        sesi_rows
+    )
+    tulis_batch_insert(
+        f, "riwayat_bid",
+        ["id", "id_sesi_lelang", "id_bidder", "nominal_bid", "waktu_bid"],
+        riwayat_bid_rows
     )
 
-    # 5. 500K Transaksi Escrow
+    # 6. Transaksi Escrow (1:1 per sesi 'Selesai')
     tulis_batch_insert(
         f, "transaksi_escrow",
         [
@@ -419,7 +627,7 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
             "dana_bersih_seller", "waktu_transaksi", "status_serah_terima",
             "catatan_transaksi"
         ],
-        gen_transaksi_rows()
+        gen_transaksi_rows(settled_sessions)
     )
 
     f.write("COMMIT;\n")
