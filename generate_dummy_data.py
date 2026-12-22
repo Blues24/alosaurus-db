@@ -1,4 +1,5 @@
 import gzip
+import json
 import random
 import re
 from datetime import datetime, timedelta
@@ -111,6 +112,20 @@ jenis_pajak_data = [
     (2, "PPN-JASA-12", "PPN Jasa Platform Digital (12%)", 12.00, "biaya_aplikasi", "Aktif"),
     (3, "PPN-PMSE-12", "PPN Perdagangan Melalui Sistem Elektronik (12%)", 12.00, "harga_terbentuk", "Aktif"),
     (4, "BEBAS-PAJAK", "Transaksi Bebas Pajak / Promo Subsidi", 0.00, "harga_terbentuk", "Aktif"),
+]
+
+rarity_data = [
+    (1, "Common"), (2, "Rare"), (3, "Epic"), (4, "Legendary"), (5, "Mythic")
+]
+rarity_map = {row[0]: row[1] for row in rarity_data}
+
+system_config_data = [
+    ("auction_duration_sec", "30", "Default durasi sesi lelang dalam detik"),
+    ("anti_snipe_window_sec", "30", "Jendela anti-snipe sebelum waktu selesai (detik)"),
+    ("settlement_grace_sec", "10", "Grace period sebelum settlement ticker memproses sesi (detik)"),
+    ("heartbeat_interval_sec", "15", "Interval heartbeat WebSocket (detik)"),
+    ("max_bid_per_user", "100", "Batas maksimum bid per user per sesi"),
+    ("min_bid_increments", "50000", "Kelipatan kenaikan bid minimum default (IDR)"),
 ]
 
 nama_depan = [
@@ -256,11 +271,31 @@ def gen_kurasi_rows():
         yield (i, i, jalur, "Disetujui", "Siap Tayang", "Lolos verifikasi kurator")
 
 
+def gen_item_variant_rows():
+    """Seed minimal item_variants: item 2 (selaras fixture WSS) dan item pada sesi 'Aktif'."""
+    target_item_ids = [2] + list(range(JUMLAH_SESI_SELESAI + 1, JUMLAH_SESI_SELESAI + JUMLAH_SESI_AKTIF + 1))
+    rows = []
+    variant_id = 1
+    for item_id in target_item_ids:
+        rar_id = contoh_item[item_id % len(contoh_item)][1]
+        rows.append((variant_id, item_id, "serial", f"ALO-SN-{item_id:06d}"))
+        variant_id += 1
+        rows.append((variant_id, item_id, "level", rarity_map[rar_id]))
+        variant_id += 1
+    return rows
+
+
 def build_sesi_data(item_seller):
-    """Bangun sesi_lelang, riwayat_bid (untuk sesi 'Aktif'), active_holds, dan settled_sessions."""
+    """Bangun sesi_lelang, riwayat_bid (sesi 'Aktif'), active_holds, settled_sessions,
+    serta seed minimal settlement_ledger, auction_watchers, notifications, dan auction_events.
+    """
     sesi_rows = []
     riwayat_bid_rows = []
     settled_sessions = []
+    settlement_ledger_rows = []
+    watcher_rows = []
+    notification_rows = []
+    auction_event_rows = []
     active_holds = {}
 
     # Offset waktu selesai sesi 'Aktif' (beberapa mendekati expiry untuk demo anti-snipe & ticker)
@@ -278,6 +313,9 @@ def build_sesi_data(item_seller):
     ]
 
     riwayat_id = 1
+    ledger_id = 1
+    notif_id = 1
+    event_id = 1
     next_incumbent_id = 4  # id 1=admin, 2=operator, 3=demo bidder (bersih tanpa hold)
 
     for i in range(1, JUMLAH_ITEM + 1):
@@ -303,6 +341,7 @@ def build_sesi_data(item_seller):
             offset_selesai = active_end_offsets[idx % len(active_end_offsets)]
             mulai = now_time - timedelta(minutes=30)
             selesai = now_time + offset_selesai
+            mulai_str = mulai.strftime("%Y-%m-%d %H:%M:%S")
 
             # Pilih incumbent unik agar 1 bidder memegang tepat 1 sesi aktif
             incumbent_id = next_incumbent_id
@@ -316,12 +355,22 @@ def build_sesi_data(item_seller):
 
             sesi_rows.append((
                 i, i,
-                mulai.strftime("%Y-%m-%d %H:%M:%S"),
+                mulai_str,
                 selesai.strftime("%Y-%m-%d %H:%M:%S"),
                 kelipatan, harga_saat_ini, incumbent_id, "Aktif",
             ))
 
+            # Event sesi dimulai
+            auction_event_rows.append((
+                event_id, i, "started", None, "Menunggu", "Aktif",
+                json.dumps({"start_price": harga_dasar}),
+                f"{mulai_str}.000",
+            ))
+            event_id += 1
+
             # Seed riwayat_bid audit log (berakhir pada incumbent_id & harga_saat_ini)
+            # serta settlement_ledger (ter-rekonsiliasi dengan saldo_tertahan),
+            # notifications (bid_outbid), auction_events (bid), dan auction_watchers.
             prev_bidder_a = 100 + idx * 2
             prev_bidder_b = 101 + idx * 2
             bid_sequence = [
@@ -329,11 +378,49 @@ def build_sesi_data(item_seller):
                 (prev_bidder_b, harga_dasar + kelipatan * 2, mulai + timedelta(minutes=12)),
                 (incumbent_id, harga_saat_ini, mulai + timedelta(minutes=20)),
             ]
+
+            prev_winner = None
+            prev_amount = 0
             for b_id, nominal, waktu in bid_sequence:
-                riwayat_bid_rows.append((
-                    riwayat_id, i, b_id, nominal, waktu.strftime("%Y-%m-%d %H:%M:%S")
+                waktu_str = waktu.strftime("%Y-%m-%d %H:%M:%S")
+                riwayat_bid_rows.append((riwayat_id, i, b_id, nominal, waktu_str))
+                auction_event_rows.append((
+                    event_id, i, "bid", b_id, "Aktif", "Aktif",
+                    json.dumps({"bid_id": riwayat_id, "amount": nominal}),
+                    f"{waktu_str}.000",
                 ))
+                event_id += 1
+
+                if prev_winner is not None:
+                    # Release hold bidder sebelumnya (type=2, delta=+prev_amount)
+                    settlement_ledger_rows.append((
+                        ledger_id, None, i, prev_winner, prev_amount, 2,
+                        f"outbid-release-sesi-{i}-bid-{riwayat_id}", waktu_str,
+                    ))
+                    ledger_id += 1
+                    notification_rows.append((
+                        notif_id, prev_winner, i, "bid_outbid",
+                        json.dumps({"auction_id": i, "new_amount": nominal, "your_amount": prev_amount}),
+                        0, waktu_str,
+                    ))
+                    notif_id += 1
+
+                # Hold saldo bidder baru (type=0, delta=-nominal)
+                settlement_ledger_rows.append((
+                    ledger_id, None, i, b_id, -nominal, 0,
+                    f"bid-hold-sesi-{i}-bid-{riwayat_id}", waktu_str,
+                ))
+                ledger_id += 1
+
+                prev_winner = b_id
+                prev_amount = nominal
                 riwayat_id += 1
+
+            # Demo bidder (id=3) memantau 3 sesi aktif pertama; bidder terdahulu memantau sesinya
+            if idx < 3:
+                watcher_rows.append((3, i, mulai_str))
+            watcher_rows.append((prev_bidder_a, i, (mulai + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")))
+            watcher_rows.append((prev_bidder_b, i, (mulai + timedelta(minutes=12)).strftime("%Y-%m-%d %H:%M:%S")))
 
         else:
             idx = i - JUMLAH_SESI_SELESAI - JUMLAH_SESI_AKTIF
@@ -346,7 +433,16 @@ def build_sesi_data(item_seller):
                 kelipatan, harga_dasar, None, "Menunggu",
             ))
 
-    return sesi_rows, active_holds, riwayat_bid_rows, settled_sessions
+    return (
+        sesi_rows,
+        active_holds,
+        riwayat_bid_rows,
+        settled_sessions,
+        settlement_ledger_rows,
+        watcher_rows,
+        notification_rows,
+        auction_event_rows,
+    )
 
 
 def gen_transaksi_rows(settled_sessions):
@@ -388,6 +484,18 @@ schema_sql = """-- =============================================================
 -- Target: MySQL / MariaDB (InnoDB)
 -- ============================================================================
 
+CREATE DATABASE IF NOT EXISTS alosaurus_db
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_unicode_ci;
+USE alosaurus_db;
+
+DROP TABLE IF EXISTS settlement_ledger;
+DROP TABLE IF EXISTS auction_events;
+DROP TABLE IF EXISTS notifications;
+DROP TABLE IF EXISTS auction_watchers;
+DROP TABLE IF EXISTS bid_history_archive;
+DROP TABLE IF EXISTS item_variants;
+DROP TABLE IF EXISTS system_config;
 DROP TABLE IF EXISTS transaksi_escrow;
 DROP TABLE IF EXISTS riwayat_bid;
 DROP TABLE IF EXISTS sesi_lelang;
@@ -538,6 +646,92 @@ CREATE TABLE transaksi_escrow (
     CONSTRAINT fk_escrow_pajak FOREIGN KEY (id_jenis_pajak) REFERENCES jenis_pajak(id)
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS settlement_ledger (
+    id            INT            NOT NULL AUTO_INCREMENT,
+    escrow_id     INT            NULL,
+    auction_id    INT            NOT NULL,
+    user_id       INT            NOT NULL,
+    delta         BIGINT         NOT NULL,   -- signed: -amount on hold/settle, +amount on release
+    type          TINYINT        NOT NULL,   -- 0=hold 1=settle 2=release/refund
+    ref           VARCHAR(64)    NULL,
+    created_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_ledger_escrow (escrow_id),
+    KEY idx_ledger_user (user_id),
+    CONSTRAINT fk_ledger_escrow  FOREIGN KEY (escrow_id)  REFERENCES transaksi_escrow (id),
+    CONSTRAINT fk_ledger_user    FOREIGN KEY (user_id)    REFERENCES bidder (id),
+    CONSTRAINT fk_ledger_auction FOREIGN KEY (auction_id) REFERENCES sesi_lelang (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS item_variants (
+    id            INT            NOT NULL AUTO_INCREMENT,
+    item_id       INT            NOT NULL,
+    variant_key   VARCHAR(64)    NOT NULL,
+    variant_value VARCHAR(255)   NULL,
+    created_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_item_variant (item_id, variant_key),
+    CONSTRAINT fk_variant_item FOREIGN KEY (item_id) REFERENCES item (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS auction_watchers (
+    user_id       INT            NOT NULL,
+    auction_id    INT            NOT NULL,
+    created_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, auction_id),
+    KEY idx_auction (auction_id),
+    CONSTRAINT fk_watch_user    FOREIGN KEY (user_id)    REFERENCES bidder (id),
+    CONSTRAINT fk_watch_auction FOREIGN KEY (auction_id) REFERENCES sesi_lelang (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id            INT            NOT NULL AUTO_INCREMENT,
+    user_id       INT            NOT NULL,
+    auction_id    INT            NULL,
+    ntype         ENUM('bid_outbid','won','lost','escrow_opened','escrow_released','escrow_refunded','sniped_hold','extension') NOT NULL,
+    payload_json  JSON           NULL,
+    is_read       TINYINT(1)     NOT NULL DEFAULT 0,
+    created_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_notif_user_unread (user_id, is_read, created_at),
+    CONSTRAINT fk_notif_user    FOREIGN KEY (user_id)    REFERENCES bidder (id),
+    CONSTRAINT fk_notif_auction FOREIGN KEY (auction_id) REFERENCES sesi_lelang (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS system_config (
+    config_key    VARCHAR(64)    NOT NULL,
+    value         VARCHAR(255)   NOT NULL,
+    description   VARCHAR(255)   NULL,
+    updated_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (config_key)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS bid_history_archive (
+    id            INT            NOT NULL,
+    auction_id    INT            NOT NULL,
+    bidder_id     INT            NOT NULL,
+    amount        BIGINT         NOT NULL,
+    created_at    DATETIME       NOT NULL,
+    archived_at   DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS auction_events (
+    id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    auction_id    INT             NOT NULL,
+    event_type    VARCHAR(32)     NOT NULL,  -- 'started','bid','extended','settled','cancelled','expired'
+    actor_id      INT             NULL,
+    prev_status   VARCHAR(30)     NULL,
+    new_status    VARCHAR(30)     NULL,
+    detail_json   JSON            NULL,
+    created_at    DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    KEY idx_auction_type (auction_id, event_type),
+    KEY idx_created (created_at),
+    CONSTRAINT fk_evt_auction FOREIGN KEY (auction_id) REFERENCES sesi_lelang (id),
+    CONSTRAINT fk_evt_actor   FOREIGN KEY (actor_id)   REFERENCES bidder (id)
+) ENGINE=InnoDB;
+
 START TRANSACTION;
 
 """
@@ -555,9 +749,7 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
     tulis_batch_insert(f, "kategori", ["id", "nama_kategori"], [
         (1, "Akun Game"), (2, "Utilitas"), (3, "Item Langka")
     ])
-    tulis_batch_insert(f, "rarity", ["id", "nama_rarity"], [
-        (1, "Common"), (2, "Rare"), (3, "Epic"), (4, "Legendary"), (5, "Mythic")
-    ])
+    tulis_batch_insert(f, "rarity", ["id", "nama_rarity"], rarity_data)
     tulis_batch_insert(f, "platform", ["id", "nama_platform"], [
         (1, "Mobile Legends"), (2, "Valorant"), (3, "Genshin Impact"),
         (4, "Steam (CS2 / Dota 2)"), (5, "Roblox")
@@ -575,6 +767,11 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
         ["id", "kode_pajak", "nama_pajak", "persentase_tarif", "dasar_pengenaan", "status"],
         jenis_pajak_data
     )
+    tulis_batch_insert(
+        f, "system_config",
+        ["config_key", "value", "description"],
+        system_config_data
+    )
 
     # 3. 500K Seller
     tulis_batch_insert(
@@ -586,7 +783,16 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
     # Siapkan item & sesi lebih dulu agar saldo_tertahan incumbent cocok tepat
     # dengan harga_saat_ini sesi 'Aktif', dan transaksi_escrow 1:1 dengan sesi 'Selesai'.
     item_rows, item_seller = build_item_rows()
-    sesi_rows, active_holds, riwayat_bid_rows, settled_sessions = build_sesi_data(item_seller)
+    (
+        sesi_rows,
+        active_holds,
+        riwayat_bid_rows,
+        settled_sessions,
+        settlement_ledger_rows,
+        watcher_rows,
+        notification_rows,
+        auction_event_rows,
+    ) = build_sesi_data(item_seller)
 
     # 4. 500K Bidder (dengan role, email unik, password_hash bcrypt, dan saldo_tertahan ter-rekonsiliasi)
     tulis_batch_insert(
@@ -595,11 +801,16 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
         gen_bidder_rows(password_hashes, active_holds)
     )
 
-    # 5. 50K Item, Kurasi, Sesi Lelang, dan Riwayat Bid (sampel untuk sesi 'Aktif')
+    # 5. 50K Item, Item Variants (minimal), Kurasi, Sesi Lelang, dan Riwayat Bid (sampel untuk sesi 'Aktif')
     tulis_batch_insert(
         f, "item",
         ["id", "kode_item", "id_seller", "id_kategori", "id_platform", "id_rarity", "nama_item", "harga_dasar", "stok", "status"],
         item_rows
+    )
+    tulis_batch_insert(
+        f, "item_variants",
+        ["id", "item_id", "variant_key", "variant_value"],
+        gen_item_variant_rows()
     )
     tulis_batch_insert(
         f, "kurasi_lot",
@@ -628,6 +839,29 @@ with gzip.open(OUTPUT_FILE, "wt", encoding="utf-8", compresslevel=6) as f:
             "catatan_transaksi"
         ],
         gen_transaksi_rows(settled_sessions)
+    )
+
+    # 7. Tabel pendukung alosaurus-wss (seed minimal, ter-rekonsiliasi dengan sesi 'Aktif')
+    # Catatan: bid_history_archive sengaja dibiarkan kosong agar tidak bentrok PK id dengan riwayat_bid.
+    tulis_batch_insert(
+        f, "settlement_ledger",
+        ["id", "escrow_id", "auction_id", "user_id", "delta", "type", "ref", "created_at"],
+        settlement_ledger_rows
+    )
+    tulis_batch_insert(
+        f, "auction_watchers",
+        ["user_id", "auction_id", "created_at"],
+        watcher_rows
+    )
+    tulis_batch_insert(
+        f, "notifications",
+        ["id", "user_id", "auction_id", "ntype", "payload_json", "is_read", "created_at"],
+        notification_rows
+    )
+    tulis_batch_insert(
+        f, "auction_events",
+        ["id", "auction_id", "event_type", "actor_id", "prev_status", "new_status", "detail_json", "created_at"],
+        auction_event_rows
     )
 
     f.write("COMMIT;\n")
